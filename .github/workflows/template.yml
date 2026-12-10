@@ -1,0 +1,43 @@
+name: Template checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  contracts:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: template/go.mod
+          cache: true
+          cache-dependency-path: template/go.mod
+      - run: go -C template run ./tools/check
+      - name: Cross-compile template for macOS
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go -C template build ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go -C template build ./...
+      - run: go -C tools/template-tests vet ./...
+      - run: go -C tools/template-tests run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --config ../../template/.golangci.yml
+      - run: go -C tools/template-tests test -count=1 ./...
+  vuln:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: template/go.mod
+          cache: true
+          cache-dependency-path: template/go.mod
+      - run: go -C template run ./tools/check vuln
