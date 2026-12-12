@@ -10,9 +10,27 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
+
+var (
+	gonewOnce    sync.Once
+	gonewPath    string
+	gonewTempDir string
+	gonewErr     error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if gonewTempDir != "" {
+		_ = os.RemoveAll(gonewTempDir)
+	}
+	os.Exit(code)
+}
 
 func TestMaintenanceFormatting(t *testing.T) {
 	inputs, err := files(".")
@@ -76,11 +94,19 @@ func TestPackReproducible(t *testing.T) {
 }
 
 func TestPackExcludesNonSourceInputs(t *testing.T) {
+	gitignore, err := os.ReadFile(filepath.Join(repository(t), "template", ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
 	inputs := map[string]string{
-		".gitignore":                  ".env\n.env.*\n.handoff\n.claude/\n.cursor/\n/artifacts/\n/bin/\n/.worktrees/\n*.test\n",
+		".gitignore":                  string(gitignore),
 		"go.mod":                      "module " + module + "\n",
 		"nested/artifacts/keep.txt":   "ordinary nested source fixture",
+		"app":                         "synthetic built binary",
+		"app.exe":                     "synthetic built windows binary",
+		"check":                       "synthetic built check binary",
+		"check.exe":                   "synthetic built windows check binary",
 		".env":                        "FAKE_TOKEN=synthetic",
 		".env.local":                  "FAKE_TOKEN=synthetic",
 		"nested/.env":                 "FAKE_TOKEN=synthetic",
@@ -205,6 +231,35 @@ func TestPackRejectsUntrackedSymlink(t *testing.T) {
 	}
 }
 
+func TestPackArchiveCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]string
+		valid bool
+	}{
+		{"vendor modules.txt", map[string]string{"vendor/modules.txt": "# vendored\n"}, false},
+		{"vendor package", map[string]string{"vendor/example.com/dep/dep.go": "package dep\n"}, false},
+		{"nested vendor package", map[string]string{"internal/vendor/example.com/dep/dep.go": "package dep\n"}, false},
+		{"nested module", map[string]string{"sub/go.mod": "module example.com/sub\n"}, false},
+		{"nested module uppercase", map[string]string{"sub/GO.MOD": "module example.com/sub\n"}, false},
+		{"ordinary vendor package name", map[string]string{"internal/vendor/keep.go": "package vendor\n"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			initRepository(t, root)
+			writeFiles(t, root, map[string]string{"go.mod": "module " + module + "\n"})
+			writeFiles(t, root, tc.extra)
+			err := pack(root, filepath.Join(t.TempDir(), "proxy"))
+			if tc.valid && err != nil {
+				t.Fatalf("pack() unexpected error = %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatalf("pack() accepted incompatible archive input %v", tc.extra)
+			}
+		})
+	}
+}
+
 func command(t *testing.T, dir string, env []string, name string, args ...string) ([]byte, error) {
 	t.Helper()
 	cmd := exec.Command(name, args...)
@@ -223,15 +278,54 @@ func goCommand(t *testing.T, dir, base, cache string, args ...string) ([]byte, e
 	return command(t, dir, env, "go", args...)
 }
 
+func gonewBinary(t *testing.T) string {
+	t.Helper()
+	if tool := strings.TrimSpace(os.Getenv("GONEW_BIN")); tool != "" {
+		if filepath.Base(tool) != tool {
+			abs, err := filepath.Abs(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return abs
+		}
+		return tool
+	}
+	gonewOnce.Do(func() {
+		gonewTempDir, gonewErr = os.MkdirTemp("", "template-tests-gonew-*")
+		if gonewErr != nil {
+			return
+		}
+		cmd := exec.Command("go", "install", gonew)
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOBIN="+gonewTempDir)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			gonewErr = fmt.Errorf("install %s: %w\n%s", gonew, err, out)
+			return
+		}
+		bin := filepath.Join(gonewTempDir, "gonew")
+		if runtime.GOOS == "windows" {
+			bin += ".exe"
+		}
+		gonewPath = bin
+	})
+	if gonewErr != nil {
+		t.Fatal(gonewErr)
+	}
+	return gonewPath
+}
+
 func generate(t *testing.T, base, proxy, name, destination string) error {
 	t.Helper()
-	tool := os.Getenv("GONEW_BIN")
+	tool := gonewBinary(t)
 	args := []string{module + "@" + version, name, destination}
-	if tool == "" {
-		tool = "go"
-		args = append([]string{"run", gonew}, args...)
-	}
-	env := append(os.Environ(), "GOPROXY="+proxy+",https://proxy.golang.org", "GONOSUMDB="+module, "GOWORK=off", "GOMODCACHE="+filepath.Join(base, "mod"), "GOFLAGS=-modcacherw")
+	env := append(os.Environ(),
+		"GOPROXY="+proxy+",off",
+		"GONOPROXY=none",
+		"GONOSUMDB="+module,
+		"GOWORK=off",
+		"GOMODCACHE="+filepath.Join(base, "mod"),
+		"GOFLAGS=-modcacherw",
+	)
 	_, err := command(t, base, env, tool, args...)
 	return err
 }
@@ -254,12 +348,36 @@ func TestNativeGeneration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	assertExpectedManifest(t, a)
 	assertGeneratedFiles(t, root, name, a, b)
 	assertPrivateFilesAbsent(t, a)
 	checkGeneratedProjects(t, base, a, b)
 	assertDestinationSafety(t, base, proxyPath, name, a)
 	assertSourceIdentity(t, base, name, a)
 	assertImports(t, base, name, a)
+}
+
+func TestGenerateIsolatesFromGoPrivate(t *testing.T) {
+	root := repository(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := filepath.Join(base, "proxy")
+	if err := pack(filepath.Join(root, "template"), proxy); err != nil {
+		t.Fatal(err)
+	}
+	// Ensure gonew is prepared before locking down GOPRIVATE and GOVCS.
+	_ = gonewBinary(t)
+	t.Setenv("GOPRIVATE", "github.com/samuelj1519/*")
+	t.Setenv("GONOPROXY", "")
+	t.Setenv("GOVCS", "*:off")
+
+	dst := filepath.Join(base, "isolated")
+	if err := generate(t, base, proxyURL(proxy), "example.com/acme/isolated", dst); err != nil {
+		t.Fatalf("generate() failed under matching GOPRIVATE: %v", err)
+	}
+	assertExpectedManifest(t, dst)
 }
 
 func TestModuleNames(t *testing.T) {
@@ -318,6 +436,39 @@ func TestGeneratedFilesPreserveNonImportModuleText(t *testing.T) {
 	})
 	initRepository(t, root)
 	assertGeneratedFiles(t, root, name, filepath.Join(root, "a"), filepath.Join(root, "b"))
+}
+
+func assertExpectedManifest(t *testing.T, project string) {
+	t.Helper()
+	want := []string{
+		".editorconfig",
+		".gitattributes",
+		".githooks/pre-commit",
+		".github/workflows/check.yml",
+		".gitignore",
+		".golangci.yml",
+		"AGENTS.md",
+		"LICENSE",
+		"README.md",
+		"cmd/app/main.go",
+		"cmd/app/main_test.go",
+		"docs/architecture.md",
+		"docs/conventions.md",
+		"go.mod",
+		"internal/text/normalize.go",
+		"internal/text/normalize_test.go",
+		"tools/check/main.go",
+		"tools/check/main_test.go",
+	}
+	gotMap := readFiles(t, project)
+	got := make([]string, 0, len(gotMap))
+	for name := range gotMap {
+		got = append(got, name)
+	}
+	sort.Strings(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("generated manifest mismatch:\n got: %v\nwant: %v", got, want)
+	}
 }
 
 func assertGeneratedFiles(t *testing.T, root, name, a, b string) {
@@ -419,24 +570,25 @@ func TestProxyURL(t *testing.T) {
 
 func TestBehaviorMutations(t *testing.T) {
 	root := repository(t)
-	input, err := os.ReadFile(filepath.Join(root, "template/internal/text/normalize.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct{ name, old, new string }{
-		{"accept-empty", "len(words) == 0", "len(words) < 0"},
-		{"keep-case", "strings.ToLower(strings.Join(words, \" \"))", "strings.Join(words, \" \")"},
-		{"wrong-separator", "strings.Join(words, \" \")", "strings.Join(words, \"_\")"},
+	for _, tc := range []struct{ name, source string }{
+		{
+			"accept-empty",
+			"package text\n\nimport (\n\t\"errors\"\n\t\"strings\"\n)\n\nvar ErrEmpty = errors.New(\"input must contain a word\")\n\nfunc Normalize(input string) (string, error) {\n\treturn strings.ToLower(strings.Join(strings.Fields(input), \" \")), nil\n}\n",
+		},
+		{
+			"keep-case",
+			"package text\n\nimport (\n\t\"errors\"\n\t\"strings\"\n)\n\nvar ErrEmpty = errors.New(\"input must contain a word\")\n\nfunc Normalize(input string) (string, error) {\n\twords := strings.Fields(input)\n\tif len(words) == 0 {\n\t\treturn \"\", ErrEmpty\n\t}\n\treturn strings.Join(words, \" \"), nil\n}\n",
+		},
+		{
+			"wrong-separator",
+			"package text\n\nimport (\n\t\"errors\"\n\t\"strings\"\n)\n\nvar ErrEmpty = errors.New(\"input must contain a word\")\n\nfunc Normalize(input string) (string, error) {\n\twords := strings.Fields(input)\n\tif len(words) == 0 {\n\t\treturn \"\", ErrEmpty\n\t}\n\treturn strings.ToLower(strings.Join(words, \"_\")), nil\n}\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := t.TempDir()
 			source := filepath.Join(base, "source")
 			copyTemplate(t, root, source)
-			if bytes.Count(input, []byte(tc.old)) != 1 {
-				t.Fatal("mutation anchor changed")
-			}
-			changed := bytes.Replace(input, []byte(tc.old), []byte(tc.new), 1)
-			if err := os.WriteFile(filepath.Join(source, "internal/text/normalize.go"), changed, 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(source, "internal/text/normalize.go"), []byte(tc.source), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := goCommand(t, source, base, "build", "test", "-run=^$", "./internal/..."); err != nil {
@@ -480,6 +632,28 @@ func ProbeNoLint() {
 		}
 	})
 
+	t.Run("does not exempt production files matching _test.go substring", func(t *testing.T) {
+		base := t.TempDir()
+		source := filepath.Join(base, "source")
+		copyTemplate(t, root, source)
+		probe := `package text
+
+func ProbeGoldenForceAssert(v any) string {
+	return v.(string)
+}
+`
+		if err := os.WriteFile(filepath.Join(source, "internal/text/probe_test.golden.go"), []byte(probe), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, err := goCommand(t, source, base, "", "run", "./tools/check")
+		if err == nil {
+			t.Fatalf("linter guardrail passed despite violation in probe_test.golden.go:\n%s", out)
+		}
+		if !bytes.Contains(out, []byte("forcetypeassert")) {
+			t.Fatalf("expected forcetypeassert diagnostic, got:\n%s", out)
+		}
+	})
+
 	t.Run("allows forcetypeassert in test files", func(t *testing.T) {
 		base := t.TempDir()
 		source := filepath.Join(base, "source")
@@ -512,20 +686,51 @@ func TestPreCommitHookFalsifiable(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "source")
 	copyTemplate(t, root, source)
-	badFile := filepath.Join(source, "internal/text/bad_fmt.go")
-	if err := os.WriteFile(badFile, []byte("package text\n\nfunc   badFmt() {}\n"), 0o644); err != nil {
+	initRepository(t, source)
+
+	badFile := filepath.Join(source, "internal/artifacts/bad_fmt.go")
+	if err := os.MkdirAll(filepath.Dir(badFile), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env := append(os.Environ(), "GOWORK=off", "GOCACHE="+filepath.Join(base, "build"))
-	out, err := command(t, source, env, "sh", ".githooks/pre-commit")
-	if err == nil || !bytes.Contains(out, []byte("Unformatted Go files")) {
-		t.Fatalf("pre-commit hook failed to reject unformatted Go file: err=%v\n%s", err, out)
+	if err := os.WriteFile(badFile, []byte("package artifacts\n\nfunc   badFmt() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := command(t, source, os.Environ(), "git", "add", "."); err != nil {
+		t.Fatal(err)
+	}
+
+	env := append(os.Environ(), "GOWORK=off", "GOCACHE="+filepath.Join(base, "build"))
+	// Format in working tree without re-staging: pre-commit must still reject the unformatted staged index.
 	if _, err := goCommand(t, source, base, "build", "run", "./tools/check", "fmt"); err != nil {
 		t.Fatalf("tools/check fmt failed: %v", err)
 	}
+	out, err := command(t, source, env, "sh", ".githooks/pre-commit")
+	if err == nil || !bytes.Contains(out, []byte("unformatted Go files")) || !bytes.Contains(out, []byte("internal/artifacts/bad_fmt.go")) {
+		t.Fatalf("pre-commit hook failed to reject staged unformatted file: err=%v\n%s", err, out)
+	}
+
+	// Re-stage the formatted file, then leave an unrelated unformatted and vet-failing unstaged file in the working tree.
+	if _, err := command(t, source, os.Environ(), "git", "add", "internal/artifacts/bad_fmt.go"); err != nil {
+		t.Fatal(err)
+	}
+	dirtyFile := filepath.Join(source, "internal/text/dirty_wip.go")
+	if err := os.WriteFile(dirtyFile, []byte("package text\n\nimport \"fmt\"\n\nfunc   dirtyUnstaged() { fmt.Printf(\"%d\", \"not-an-int\") }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if out, err := command(t, source, env, "sh", ".githooks/pre-commit"); err != nil {
-		t.Fatalf("pre-commit hook failed after formatting: %v\n%s", err, out)
+		t.Fatalf("pre-commit hook failed on clean staged index with dirty working tree: %v\n%s", err, out)
+	}
+
+	// Stage a formatted file with a go vet error and verify pre-commit rejects it.
+	vetFile := filepath.Join(source, "internal/text/bad_vet.go")
+	if err := os.WriteFile(vetFile, []byte("package text\n\nimport \"fmt\"\n\nfunc badVet() {\n\tfmt.Printf(\"%d\", \"not-an-int\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := command(t, source, os.Environ(), "git", "add", "internal/text/bad_vet.go"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := command(t, source, env, "sh", ".githooks/pre-commit"); err == nil || !bytes.Contains(out, []byte("bad_vet.go")) {
+		t.Fatalf("pre-commit hook failed to reject staged go vet error: err=%v\n%s", err, out)
 	}
 }
 

@@ -13,7 +13,7 @@ go run ./tools/check vuln     # govulncheck ./... (on demand or before releases)
 
 `tools/check` launches pinned `golangci-lint` and `govulncheck` via `go run module@version`. Set `GOLANGCI_LINT_BIN` or `GOVULNCHECK_BIN` to point at preinstalled binaries in offline or sandboxed environments.
 
-Optional `.githooks/pre-commit` runs `gofmt` and `go vet ./...` locally so commits finish in under a second without downloading tools.
+Optional `.githooks/pre-commit` exports the staged Git index and runs `go run ./tools/check pre-commit` (`gofmt` and `go vet ./...`) locally so commits check only staged changes without downloading tools.
 
 ## Linting
 

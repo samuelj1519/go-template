@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ func TestCheckMode(t *testing.T) {
 	}{
 		{nil, "check", true},
 		{[]string{"fmt"}, "fmt", true},
+		{[]string{"pre-commit"}, "pre-commit", true},
 		{[]string{"vuln"}, "vuln", true},
 		{[]string{"unknown"}, "", false},
 		{[]string{"vuln", "extra"}, "", false},
@@ -55,7 +57,7 @@ func TestFormattingIncludesBuildVariants(t *testing.T) {
 			root := t.TempDir()
 			t.Chdir(root)
 			t.Setenv("GOWORK", "off")
-			writeCheckFile(t, root, "go.mod", "module example.com/format\n\ngo 1.27.4\n")
+			writeCheckFile(t, root, "go.mod", "module example.com/format\n\ngo 1.27.5\n")
 			writeCheckFile(t, root, "active.go", "package example\n")
 			writeCheckFile(t, root, ".worktrees/wip/ignored_wip.go", "package wip\n\nfunc   Unformatted() {}\n")
 			writeCheckFile(t, root, tc.name+".go", tc.source)
@@ -80,6 +82,84 @@ func TestFormattingIncludesBuildVariants(t *testing.T) {
 				t.Fatalf("check(fmt) modified ignored .worktrees file: %q", wipData)
 			}
 		})
+	}
+}
+
+func TestGoFilesDirectoryFiltering(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("GOWORK", "off")
+
+	unformatted := "package sample\n\nfunc   Bad() {}\n"
+	writeCheckFile(t, root, "go.mod", "module example.com/filter\n\ngo 1.27.5\n")
+	writeCheckFile(t, root, "artifacts/ignored.go", unformatted)
+	writeCheckFile(t, root, "vendor/ignored.go", unformatted)
+	writeCheckFile(t, root, "internal/.hidden/ignored.go", unformatted)
+	writeCheckFile(t, root, "internal/artifacts/keep.go", unformatted)
+	writeCheckFile(t, root, "internal/vendor/keep.go", unformatted)
+
+	paths, err := goFiles()
+	if err != nil {
+		t.Fatalf("goFiles() error = %v", err)
+	}
+	want := []string{
+		filepath.Join("internal", "artifacts", "keep.go"),
+		filepath.Join("internal", "vendor", "keep.go"),
+	}
+	if !slices.Equal(paths, want) {
+		t.Fatalf("goFiles() = %v; want %v", paths, want)
+	}
+
+	if err := check([]string{"fmt"}); err != nil {
+		t.Fatalf("check(fmt) error = %v", err)
+	}
+	if err := checkFormat(); err != nil {
+		t.Fatalf("checkFormat() after fmt error = %v", err)
+	}
+	for _, ignored := range []string{"artifacts/ignored.go", "vendor/ignored.go", "internal/.hidden/ignored.go"} {
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(ignored)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != unformatted {
+			t.Fatalf("check(fmt) modified ignored file %s: %q", ignored, data)
+		}
+	}
+}
+
+func TestFormattingSkipsSymlinks(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	externalFile := filepath.Join(outside, "external.go")
+	unformatted := "package external\n\nfunc   External() {}\n"
+	if err := os.WriteFile(externalFile, []byte(unformatted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(root)
+	t.Setenv("GOWORK", "off")
+	writeCheckFile(t, root, "go.mod", "module example.com/symlink\n\ngo 1.27.5\n")
+	writeCheckFile(t, root, "main.go", "package main\n")
+
+	if err := os.Symlink(externalFile, filepath.Join(root, "linked.go")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows runner lacks symlink privilege")
+		}
+		t.Fatal(err)
+	}
+
+	if err := checkFormat(); err != nil {
+		t.Fatalf("checkFormat() scanned symlinked file: %v", err)
+	}
+	if err := check([]string{"fmt"}); err != nil {
+		t.Fatalf("check(fmt) error = %v", err)
+	}
+	got, err := os.ReadFile(externalFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != unformatted {
+		t.Fatalf("check(fmt) modified external symlink target: %q", got)
 	}
 }
 

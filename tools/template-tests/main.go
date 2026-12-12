@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -175,6 +176,9 @@ func gitFiles(root string) ([]string, error) {
 }
 
 func listedFiles(root string, names []string) (map[string][]byte, error) {
+	if err := validateArchiveInputs(names); err != nil {
+		return nil, err
+	}
 	inputs := make(map[string][]byte)
 	for _, name := range names {
 		path := filepath.Join(root, filepath.FromSlash(name))
@@ -192,6 +196,31 @@ func listedFiles(root string, names []string) (map[string][]byte, error) {
 		inputs[name] = data
 	}
 	return inputs, nil
+}
+
+func validateArchiveInputs(names []string) error {
+	for _, name := range names {
+		if name != "go.mod" && strings.EqualFold(path.Base(name), "go.mod") {
+			return fmt.Errorf("template nested or non-canonical go.mod rejected: %s", name)
+		}
+		if isVendoredArchivePath(name) {
+			return fmt.Errorf("template vendored path rejected: %s", name)
+		}
+	}
+	return nil
+}
+
+func isVendoredArchivePath(name string) bool {
+	if name == "vendor/modules.txt" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(name, "vendor/"); ok {
+		return strings.Contains(rest, "/")
+	}
+	if _, rest, ok := strings.Cut(name, "/vendor/"); ok {
+		return strings.Contains(rest, "/")
+	}
+	return false
 }
 
 func rewriteModule(name string, data []byte, sourceModule, destinationModule string) ([]byte, error) {

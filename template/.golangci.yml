@@ -23,7 +23,7 @@ linters:
       require-specific: true
   exclusions:
     rules:
-      - path: _test\.go
+      - path: _test\.go$
         linters:
           - forcetypeassert
 formatters:

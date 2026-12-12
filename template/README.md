@@ -2,7 +2,7 @@
 
 An MIT-licensed Go CLI template with a standard-library text normalization example.
 
-Requires Go 1.27.4 and a C compiler for the race detector (`-race`).
+Requires Go 1.27.5 and a C compiler for the race detector (`-race`).
 
 ```sh
 go run ./cmd/app "  Hello WORLD  "
@@ -12,7 +12,7 @@ go run ./tools/check fmt
 go run ./tools/check vuln
 ```
 
-The CLI prints `hello world`. Empty input or a failed stdout write prints a diagnostic to stderr and exits 1.
+The CLI prints `hello world`. Empty input or a failed stdout write prints a diagnostic to stderr and exits 1 (except Unix `SIGPIPE` on a closed pipe).
 `go run ./tools/check` runs `gofmt`, `go vet ./...`, `golangci-lint run`, and `go test -race ./...`. `go run ./tools/check vuln` runs `govulncheck ./...` on demand or before releases.
 
 `cmd/app` owns CLI wiring and I/O; `internal/text` owns pure rules; `tools/check` owns checks. See [architecture](docs/architecture.md) and [conventions](docs/conventions.md).

@@ -1,11 +1,17 @@
 #!/bin/sh
 set -eu
 
-unformatted=$(find . \( -path './.*' -o -path './artifacts' -o -path './vendor' \) -prune -o -name '*.go' -exec gofmt -l {} +)
-if [ -n "$unformatted" ]; then
-  echo "Unformatted Go files (run 'go run ./tools/check fmt'):" >&2
-  echo "$unformatted" >&2
-  exit 1
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/pre-commit.XXXXXX")
+cleanup() {
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+git checkout-index -a -f --prefix="$tmp/"
+if [ ! -f "$tmp/go.mod" ]; then
+  exit 0
 fi
 
-GOWORK=off go vet ./...
+GOWORK=off go -C "$tmp" run ./tools/check pre-commit

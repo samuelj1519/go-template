@@ -56,6 +56,11 @@ func check(args []string) error {
 	switch mode {
 	case "fmt":
 		return formatFiles()
+	case "pre-commit":
+		if err := checkFormat(); err != nil {
+			return err
+		}
+		return execCmd("go", "vet", "./...")
 	case "vuln":
 		return runTool("GOVULNCHECK_BIN", vulnModule, "./...")
 	}
@@ -75,10 +80,10 @@ func checkMode(args []string) (string, error) {
 	if len(args) == 0 {
 		return "check", nil
 	}
-	if len(args) == 1 && (args[0] == "fmt" || args[0] == "vuln") {
+	if len(args) == 1 && (args[0] == "fmt" || args[0] == "pre-commit" || args[0] == "vuln") {
 		return args[0], nil
 	}
-	return "", errors.New("usage: go run ./tools/check [fmt|vuln]")
+	return "", errors.New("usage: go run ./tools/check [fmt|pre-commit|vuln]")
 }
 
 func goFiles() ([]string, error) {
@@ -88,18 +93,27 @@ func goFiles() ([]string, error) {
 			return err
 		}
 		if entry.IsDir() {
-			name := entry.Name()
-			if path != "." && (strings.HasPrefix(name, ".") || name == "artifacts" || name == "vendor") {
+			if shouldSkipDir(path, entry.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if strings.HasSuffix(entry.Name(), ".go") {
+		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".go") {
 			paths = append(paths, path)
 		}
 		return nil
 	})
 	return paths, err
+}
+
+func shouldSkipDir(path, name string) bool {
+	if path == "." {
+		return false
+	}
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	return path == "artifacts" || path == "vendor"
 }
 
 func formatFiles() error {

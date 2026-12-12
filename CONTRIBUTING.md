@@ -14,19 +14,20 @@ Go downloads, builds, and caches the pinned `gonew` tool and the template. Hyphe
 
 ## Test an unpublished local template
 
-Prepare the local module proxy:
+Prepare the local module proxy and install the pinned `gonew` tool once:
 
 ```sh
 go -C tools/template-tests run . pack
+GOBIN="$PWD/artifacts/bin" go install golang.org/x/tools/cmd/gonew@v0.52.0
 ```
 
-Create a project against the local proxy (POSIX shell):
+Create a project strictly against the local proxy (POSIX shell):
 
 ```sh
-GOPROXY="file://$PWD/artifacts/proxy,https://proxy.golang.org" GONOSUMDB=github.com/samuelj1519/go-template/template go run golang.org/x/tools/cmd/gonew@v0.52.0 github.com/samuelj1519/go-template/template@latest example.com/my-app ../my-app
+GOPROXY="file://$PWD/artifacts/proxy,off" GONOPROXY=none GONOSUMDB=github.com/samuelj1519/go-template/template ./artifacts/bin/gonew github.com/samuelj1519/go-template/template@latest example.com/my-app ../my-app
 ```
 
-On PowerShell, set `$env:GOPROXY = ([Uri](Join-Path $PWD 'artifacts/proxy')).AbsoluteUri + ',https://proxy.golang.org'` and `$env:GONOSUMDB = 'github.com/samuelj1519/go-template/template'`, then run the same `go run` command.
+On PowerShell, set `$env:GOBIN = Join-Path $PWD 'artifacts/bin'` and run `go install golang.org/x/tools/cmd/gonew@v0.52.0`, then set `$env:GOPROXY = ([Uri](Join-Path $PWD 'artifacts/proxy')).AbsoluteUri + ',off'`, `$env:GONOPROXY = 'none'`, and `$env:GONOSUMDB = 'github.com/samuelj1519/go-template/template'` before running `./artifacts/bin/gonew.exe github.com/samuelj1519/go-template/template@latest example.com/my-app ../my-app`.
 
 ## Verify maintenance
 
