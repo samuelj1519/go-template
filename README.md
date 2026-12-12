@@ -7,10 +7,10 @@ A lightweight, MIT-licensed Go CLI project template designed for `gonew`, modern
 Requires Go 1.27.5. Run from the parent directory where you want to create your new project:
 
 ```sh
-go run golang.org/x/tools/cmd/gonew@v0.52.0 github.com/samuelj1519/go-template/template@v1.0.0 github.com/acme/orders ./orders
+go run golang.org/x/tools/cmd/gonew@v0.52.0 github.com/samuelj1519/go-template/template@v1.0.1 github.com/acme/orders ./orders
 ```
 
-Replace `github.com/acme/orders` with your module path and `./orders` with your target directory. Use `@main` instead of `@v1.0.0` to track the latest unreleased template.
+Replace `github.com/acme/orders` with your module path and `./orders` with your target directory. Use `@main` instead of `@v1.0.1` to track the latest unreleased template.
 
 ## What's inside `template/`
 

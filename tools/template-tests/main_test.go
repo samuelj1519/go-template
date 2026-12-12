@@ -60,9 +60,21 @@ func repository(t *testing.T) string {
 	return root
 }
 
+func cleanGitEnv(t *testing.T, extra ...string) []string {
+	t.Helper()
+	env, err := isolatedGitEnv(os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env = append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	return append(env, extra...)
+}
+
 func initRepository(t *testing.T, root string) {
 	t.Helper()
-	if _, err := command(t, root, os.Environ(), "git", "init", "--quiet"); err != nil {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	if _, err := command(t, root, cleanGitEnv(t), "git", "init", "--quiet"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -115,6 +127,8 @@ func TestPackExcludesNonSourceInputs(t *testing.T) {
 		".worktrees/review/go.mod":    "synthetic worktree",
 		"cpu.test":                    "synthetic test binary",
 		"nested/cpu.test":             "synthetic test binary",
+		"cpu.test.exe":                "synthetic windows test binary",
+		"nested/cpu.test.exe":         "synthetic windows test binary",
 		".handoff":                    "synthetic maintainer state",
 		".claude/settings.local.json": "synthetic ignored agent settings",
 		".cursor/settings.json":       "synthetic ignored agent settings",
@@ -144,6 +158,39 @@ func TestPackExcludesNonSourceInputs(t *testing.T) {
 	}
 	if len(got) != len(sources) {
 		t.Errorf("archive contains %d files, want %d", len(got), len(sources))
+	}
+}
+
+func TestPackKeepsSourceDirsMatchingIgnoredBinaries(t *testing.T) {
+	gitignore, err := os.ReadFile(filepath.Join(repository(t), "template", ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	inputs := map[string]string{
+		".gitignore":                         string(gitignore),
+		"go.mod":                             "module " + module + "\n",
+		"app/service.go":                     "package app\n",
+		"app.exe/keep.txt":                   "ordinary directory fixture",
+		"check/validator.go":                 "package check\n",
+		"check.exe/keep.txt":                 "ordinary directory fixture",
+		"internal/example.test/keep.go":      "package example\n",
+		"internal/example.test.exe/keep.txt": "ordinary directory fixture",
+	}
+	writeFiles(t, root, inputs)
+	initRepository(t, root)
+	proxy := filepath.Join(t.TempDir(), "proxy")
+	if err := pack(root, proxy); err != nil {
+		t.Fatal(err)
+	}
+	got := packedFiles(t, proxy)
+	for name := range inputs {
+		if !got[name] {
+			t.Errorf("omitted source directory file %s", name)
+		}
+	}
+	if len(got) != len(inputs) {
+		t.Errorf("archive contains %d files, want %d", len(got), len(inputs))
 	}
 }
 
@@ -242,6 +289,7 @@ func TestPackArchiveCompatibility(t *testing.T) {
 		{"nested vendor package", map[string]string{"internal/vendor/example.com/dep/dep.go": "package dep\n"}, false},
 		{"nested module", map[string]string{"sub/go.mod": "module example.com/sub\n"}, false},
 		{"nested module uppercase", map[string]string{"sub/GO.MOD": "module example.com/sub\n"}, false},
+		{"hg archival", map[string]string{".hg_archival.txt": "node: synthetic\n"}, false},
 		{"ordinary vendor package name", map[string]string{"internal/vendor/keep.go": "package vendor\n"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -260,6 +308,41 @@ func TestPackArchiveCompatibility(t *testing.T) {
 	}
 }
 
+func TestValidateArchiveInputsPathRules(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		path  string
+		valid bool
+	}{
+		{"ordinary file", "docs/architecture.md", true},
+		{"colon char", "report:2026.txt", false},
+		{"question mark", "query?.txt", false},
+		{"windows reserved", "docs/CON.txt", false},
+		{"trailing dot", "docs/file.", false},
+		{"hg archival", ".hg_archival.txt", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateArchiveInputs([]string{"go.mod", tc.path})
+			if tc.valid && err != nil {
+				t.Fatalf("validateArchiveInputs(%q) unexpected error = %v", tc.path, err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatalf("validateArchiveInputs(%q) accepted invalid archive path", tc.path)
+			}
+		})
+	}
+}
+
+func TestGitFilesIgnoresStderr(t *testing.T) {
+	root := t.TempDir()
+	initRepository(t, root)
+	writeFiles(t, root, map[string]string{"go.mod": "module " + module + "\n"})
+	t.Setenv("GIT_TRACE", "1")
+	if err := pack(root, filepath.Join(t.TempDir(), "proxy")); err != nil {
+		t.Fatalf("pack() failed with GIT_TRACE=1: %v", err)
+	}
+}
+
 func command(t *testing.T, dir string, env []string, name string, args ...string) ([]byte, error) {
 	t.Helper()
 	cmd := exec.Command(name, args...)
@@ -271,7 +354,7 @@ func command(t *testing.T, dir string, env []string, name string, args ...string
 
 func goCommand(t *testing.T, dir, base, cache string, args ...string) ([]byte, error) {
 	t.Helper()
-	env := append(os.Environ(), "GOWORK=off")
+	env := cleanGitEnv(t, "GOWORK=off")
 	if cache != "" {
 		env = append(env, "GOCACHE="+filepath.Join(base, cache))
 	}
@@ -695,11 +778,11 @@ func TestPreCommitHookFalsifiable(t *testing.T) {
 	if err := os.WriteFile(badFile, []byte("package artifacts\n\nfunc   badFmt() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := command(t, source, os.Environ(), "git", "add", "."); err != nil {
+	if _, err := command(t, source, cleanGitEnv(t), "git", "add", "."); err != nil {
 		t.Fatal(err)
 	}
 
-	env := append(os.Environ(), "GOWORK=off", "GOCACHE="+filepath.Join(base, "build"))
+	env := cleanGitEnv(t, "GOWORK=off", "GOCACHE="+filepath.Join(base, "build"))
 	// Format in working tree without re-staging: pre-commit must still reject the unformatted staged index.
 	if _, err := goCommand(t, source, base, "build", "run", "./tools/check", "fmt"); err != nil {
 		t.Fatalf("tools/check fmt failed: %v", err)
@@ -708,17 +791,39 @@ func TestPreCommitHookFalsifiable(t *testing.T) {
 	if err == nil || !bytes.Contains(out, []byte("unformatted Go files")) || !bytes.Contains(out, []byte("internal/artifacts/bad_fmt.go")) {
 		t.Fatalf("pre-commit hook failed to reject staged unformatted file: err=%v\n%s", err, out)
 	}
+	// Relative TMPDIR must still reject the staged unformatted file instead of skipping checks.
+	relTmpDir := filepath.Join(source, "reltmp")
+	if err := os.MkdirAll(relTmpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{".", "reltmp"} {
+		relEnv := append(slices.Clone(env), "TMPDIR="+rel)
+		if out, err := command(t, source, relEnv, "sh", ".githooks/pre-commit"); err == nil || !bytes.Contains(out, []byte("internal/artifacts/bad_fmt.go")) {
+			t.Fatalf("pre-commit hook failed to reject staged unformatted file under TMPDIR=%q: err=%v\n%s", rel, err, out)
+		}
+	}
 
-	// Re-stage the formatted file, then leave an unrelated unformatted and vet-failing unstaged file in the working tree.
-	if _, err := command(t, source, os.Environ(), "git", "add", "internal/artifacts/bad_fmt.go"); err != nil {
+	// Re-stage the formatted file, then leave an unrelated unformatted and vet-failing unstaged file,
+	// an intent-to-add Go file (git add -N), and an untracked nested .gitattributes in the working tree.
+	if _, err := command(t, source, cleanGitEnv(t), "git", "add", "internal/artifacts/bad_fmt.go"); err != nil {
 		t.Fatal(err)
 	}
 	dirtyFile := filepath.Join(source, "internal/text/dirty_wip.go")
 	if err := os.WriteFile(dirtyFile, []byte("package text\n\nimport \"fmt\"\n\nfunc   dirtyUnstaged() { fmt.Printf(\"%d\", \"not-an-int\") }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	intentFile := filepath.Join(source, "internal/text/intent_wip.go")
+	if err := os.WriteFile(intentFile, []byte("package text\n\nfunc intentOnly() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := command(t, source, cleanGitEnv(t), "git", "add", "-N", "internal/text/intent_wip.go"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "internal/text/.gitattributes"), []byte("* text=auto eol=crlf\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if out, err := command(t, source, env, "sh", ".githooks/pre-commit"); err != nil {
-		t.Fatalf("pre-commit hook failed on clean staged index with dirty working tree: %v\n%s", err, out)
+		t.Fatalf("pre-commit hook failed on clean staged tree with dirty worktree / add -N / untracked .gitattributes: %v\n%s", err, out)
 	}
 
 	// Stage a formatted file with a go vet error and verify pre-commit rejects it.
@@ -726,11 +831,71 @@ func TestPreCommitHookFalsifiable(t *testing.T) {
 	if err := os.WriteFile(vetFile, []byte("package text\n\nimport \"fmt\"\n\nfunc badVet() {\n\tfmt.Printf(\"%d\", \"not-an-int\")\n}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := command(t, source, os.Environ(), "git", "add", "internal/text/bad_vet.go"); err != nil {
+	if _, err := command(t, source, cleanGitEnv(t), "git", "add", "internal/text/bad_vet.go"); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := command(t, source, env, "sh", ".githooks/pre-commit"); err == nil || !bytes.Contains(out, []byte("bad_vet.go")) {
 		t.Fatalf("pre-commit hook failed to reject staged go vet error: err=%v\n%s", err, out)
+	}
+}
+
+func TestTempGitOperationsPreserveCallerIndex(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell hook test runs on POSIX runners")
+	}
+	root := repository(t)
+	base := t.TempDir()
+	outer := filepath.Join(base, "outer")
+	writeFiles(t, outer, map[string]string{"sentinel.txt": "caller staged content\n"})
+	initRepository(t, outer)
+	if _, err := command(t, outer, cleanGitEnv(t), "git", "add", "sentinel.txt"); err != nil {
+		t.Fatal(err)
+	}
+	outerIndex := filepath.Join(outer, ".git", "index")
+	before, err := os.ReadFile(outerIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate running tests from inside a Git hook with caller repository variables exported.
+	t.Setenv("GIT_DIR", filepath.Join(outer, ".git"))
+	t.Setenv("GIT_WORK_TREE", outer)
+	t.Setenv("GIT_INDEX_FILE", outerIndex)
+
+	inner := filepath.Join(base, "inner")
+	copyTemplate(t, root, inner)
+	initRepository(t, inner)
+	if _, err := command(t, inner, cleanGitEnv(t), "git", "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if err := pack(inner, filepath.Join(base, "proxy")); err != nil {
+		t.Fatal(err)
+	}
+	hookEnv := cleanGitEnv(t, "GOWORK=off", "GOCACHE="+filepath.Join(base, "build"))
+	if out, err := command(t, inner, hookEnv, "sh", ".githooks/pre-commit"); err != nil {
+		t.Fatalf("pre-commit failed in isolated inner repo: %v\n%s", err, out)
+	}
+
+	after, err := os.ReadFile(outerIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("temp git test operations mutated caller GIT_INDEX_FILE")
+	}
+
+	// Verify the real pre-commit hook still honors an explicit GIT_INDEX_FILE passed by Git for that repo.
+	altIndex := filepath.Join(base, "alt.index")
+	altEnv := append(hookEnv, "GIT_INDEX_FILE="+altIndex)
+	badFile := filepath.Join(inner, "internal/text/alt_bad.go")
+	if err := os.WriteFile(badFile, []byte("package text\n\nfunc   altBad() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := command(t, inner, altEnv, "git", "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := command(t, inner, altEnv, "sh", ".githooks/pre-commit"); err == nil || !bytes.Contains(out, []byte("alt_bad.go")) {
+		t.Fatalf("pre-commit hook did not honor explicit GIT_INDEX_FILE: err=%v\n%s", err, out)
 	}
 }
 

@@ -2,6 +2,12 @@
 /app.exe
 /check
 /check.exe
+
+!/app/
+!/app.exe/
+!/check/
+!/check.exe/
+
 /artifacts/
 /bin/
 /.worktrees/
@@ -11,3 +17,7 @@
 .claude/
 .cursor/
 *.test
+*.test.exe
+
+!*.test/
+!*.test.exe/

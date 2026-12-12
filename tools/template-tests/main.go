@@ -19,6 +19,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -149,11 +151,57 @@ func moduleArchive(inputs map[string][]byte, names []string, version string) ([]
 	return archive.Bytes(), nil
 }
 
-func gitFiles(root string) ([]string, error) {
-	deletedCmd := exec.Command("git", "-C", root, "ls-files", "-d", "-z")
-	deletedData, err := deletedCmd.CombinedOutput()
+func gitLocalEnvVars() (map[string]bool, error) {
+	out, err := exec.Command("git", "rev-parse", "--local-env-vars").Output()
 	if err != nil {
-		return nil, fmt.Errorf("list deleted files: %w: %s", err, deletedData)
+		return nil, fmt.Errorf("list local git env vars: %w", err)
+	}
+	vars := make(map[string]bool)
+	for _, name := range strings.Fields(string(out)) {
+		vars[strings.ToUpper(name)] = true
+	}
+	vars["GIT_QUARANTINE_PATH"] = true
+	return vars, nil
+}
+
+func isolatedGitEnv(env []string) ([]string, error) {
+	localVars, err := gitLocalEnvVars()
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, ok := strings.Cut(kv, "=")
+		if ok && localVars[strings.ToUpper(key)] {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return filtered, nil
+}
+
+func gitOutput(root string, env []string, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return nil, fmt.Errorf("%w: %s", err, exitErr.Stderr)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+func gitFiles(root string) ([]string, error) {
+	env, err := isolatedGitEnv(os.Environ())
+	if err != nil {
+		return nil, err
+	}
+	deletedData, err := gitOutput(root, env, "ls-files", "-d", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("list deleted files: %w", err)
 	}
 	deleted := make(map[string]bool)
 	for _, name := range bytes.Split(deletedData, []byte{0}) {
@@ -161,10 +209,9 @@ func gitFiles(root string) ([]string, error) {
 			deleted[string(name)] = true
 		}
 	}
-	cmd := exec.Command("git", "-C", root, "ls-files", "-c", "-o", "--exclude-standard", "-z")
-	data, err := cmd.CombinedOutput()
+	data, err := gitOutput(root, env, "ls-files", "-c", "-o", "--exclude-standard", "-z")
 	if err != nil {
-		return nil, fmt.Errorf("list repository files: %w: %s", err, data)
+		return nil, fmt.Errorf("list repository files: %w", err)
 	}
 	var names []string
 	for _, name := range bytes.Split(data, []byte{0}) {
@@ -200,14 +247,59 @@ func listedFiles(root string, names []string) (map[string][]byte, error) {
 
 func validateArchiveInputs(names []string) error {
 	for _, name := range names {
+		if name == ".hg_archival.txt" {
+			return fmt.Errorf("template archive-omitted file rejected: %s", name)
+		}
 		if name != "go.mod" && strings.EqualFold(path.Base(name), "go.mod") {
 			return fmt.Errorf("template nested or non-canonical go.mod rejected: %s", name)
 		}
 		if isVendoredArchivePath(name) {
 			return fmt.Errorf("template vendored path rejected: %s", name)
 		}
+		if err := checkModuleFilePath(name); err != nil {
+			return fmt.Errorf("template invalid module file path %q: %w", name, err)
+		}
 	}
 	return nil
+}
+
+func checkModuleFilePath(name string) error {
+	if !utf8.ValidString(name) || name == "" || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.Contains(name, "//") {
+		return errors.New("malformed path")
+	}
+	for elem := range strings.SplitSeq(name, "/") {
+		if elem == "" || strings.Count(elem, ".") == len(elem) || strings.HasSuffix(elem, ".") {
+			return fmt.Errorf("invalid path element %q", elem)
+		}
+		for _, r := range elem {
+			if !moduleFileRuneOK(r) {
+				return fmt.Errorf("invalid char %q", r)
+			}
+		}
+		short, _, _ := strings.Cut(elem, ".")
+		if isReservedWindowsName(short) {
+			return fmt.Errorf("reserved Windows name %q", short)
+		}
+	}
+	return nil
+}
+
+func moduleFileRuneOK(r rune) bool {
+	if unicode.IsLetter(r) || ('0' <= r && r <= '9') {
+		return true
+	}
+	return strings.ContainsRune(" !#$%&()+,-.=@[]^_{}~", r)
+}
+
+func isReservedWindowsName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }
 
 func isVendoredArchivePath(name string) bool {

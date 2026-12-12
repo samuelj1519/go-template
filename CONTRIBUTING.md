@@ -7,10 +7,10 @@
 Install Go, then run one command from the directory that will contain the new project:
 
 ```sh
-go run golang.org/x/tools/cmd/gonew@v0.52.0 github.com/samuelj1519/go-template/template@v1.0.0 github.com/acme/orders ./orders
+go run golang.org/x/tools/cmd/gonew@v0.52.0 github.com/samuelj1519/go-template/template@v1.0.1 github.com/acme/orders ./orders
 ```
 
-Go downloads, builds, and caches the pinned `gonew` tool and the template. Hyphenated module paths and major-version suffixes such as `example.com/team/orders/v2` are supported; pass the directory explicitly to keep its name independent of that suffix. For a nested-module release `v1.0.0`, use repository tag `template/v1.0.0`.
+Go downloads, builds, and caches the pinned `gonew` tool and the template. Hyphenated module paths and major-version suffixes such as `example.com/team/orders/v2` are supported; pass the directory explicitly to keep its name independent of that suffix. For a nested-module release `v1.0.1`, use repository tag `template/v1.0.1`.
 
 ## Test an unpublished local template
 
@@ -24,10 +24,30 @@ GOBIN="$PWD/artifacts/bin" go install golang.org/x/tools/cmd/gonew@v0.52.0
 Create a project strictly against the local proxy (POSIX shell):
 
 ```sh
-GOPROXY="file://$PWD/artifacts/proxy,off" GONOPROXY=none GONOSUMDB=github.com/samuelj1519/go-template/template ./artifacts/bin/gonew github.com/samuelj1519/go-template/template@latest example.com/my-app ../my-app
+GOTOOLCHAIN="$(go -C template env GOVERSION)" GOPROXY="file://$PWD/artifacts/proxy,off" GONOPROXY=none GONOSUMDB=github.com/samuelj1519/go-template/template ./artifacts/bin/gonew github.com/samuelj1519/go-template/template@latest example.com/my-app ../my-app
 ```
 
-On PowerShell, set `$env:GOBIN = Join-Path $PWD 'artifacts/bin'` and run `go install golang.org/x/tools/cmd/gonew@v0.52.0`, then set `$env:GOPROXY = ([Uri](Join-Path $PWD 'artifacts/proxy')).AbsoluteUri + ',off'`, `$env:GONOPROXY = 'none'`, and `$env:GONOSUMDB = 'github.com/samuelj1519/go-template/template'` before running `./artifacts/bin/gonew.exe github.com/samuelj1519/go-template/template@latest example.com/my-app ../my-app`.
+On PowerShell, scope the temporary environment variables so subsequent commands keep normal proxy settings:
+
+```powershell
+$saved = @{}
+foreach ($name in 'GOBIN', 'GOTOOLCHAIN', 'GOPROXY', 'GONOPROXY', 'GONOSUMDB') {
+  $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+try {
+  $env:GOBIN = Join-Path $PWD 'artifacts/bin'
+  go install golang.org/x/tools/cmd/gonew@v0.52.0
+  $env:GOTOOLCHAIN = (go -C template env GOVERSION).Trim()
+  $env:GOPROXY = ([Uri](Join-Path $PWD 'artifacts/proxy')).AbsoluteUri + ',off'
+  $env:GONOPROXY = 'none'
+  $env:GONOSUMDB = 'github.com/samuelj1519/go-template/template'
+  ./artifacts/bin/gonew.exe github.com/samuelj1519/go-template/template@latest example.com/my-app ../my-app
+} finally {
+  foreach ($entry in $saved.GetEnumerator()) {
+    [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+  }
+}
+```
 
 ## Verify maintenance
 
